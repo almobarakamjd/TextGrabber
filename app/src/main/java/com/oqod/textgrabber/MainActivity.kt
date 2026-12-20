@@ -1,6 +1,10 @@
 package com.oqod.textgrabber
 
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.TextUtils
@@ -13,8 +17,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Warning
@@ -146,10 +150,14 @@ fun TextGrabberApp() {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(paddingValues)
+                // الصفحة كلها تُمرَّر: بطاقاتها وسجل النصوص قد يتجاوزان الشاشة.
+                .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             StatusCard(isEnabled = isAccessibilityEnabled)
+
+            KeepAliveCard()
 
             if (isAccessibilityEnabled) {
                 FloatingButtonToggleCard()
@@ -180,8 +188,8 @@ fun TextGrabberApp() {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             } else {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(copiedTexts) { entry ->
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    copiedTexts.forEach { entry ->
                         CopiedTextItem(entry = entry)
                     }
                 }
@@ -258,6 +266,96 @@ private fun StatusCard(isEnabled: Boolean) {
                 ),
                 style = MaterialTheme.typography.bodySmall
             )
+            if (!isEnabled) {
+                val context = LocalContext.current
+                val reason = remember { stopReasonRes(context) }
+                if (reason != null) {
+                    Text(
+                        text = stringResource(id = reason),
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * سبب توقف الخدمة كما سجّلته هي: إن كان آخر فصل منظَّم بعد آخر اتصال فقد
+ * أُطفئت من الإعدادات أو أطفأها النظام، وإن اتصلت ولم تسجّل فصلا فقد قُتل
+ * التطبيق نفسه. ولا شيء إن لم تتصل قط.
+ */
+private fun stopReasonRes(context: Context): Int? {
+    val connectedAt = MyAccessibilityService.lastConnectedAt(context)
+    if (connectedAt == 0L) return null
+    val unboundAt = MyAccessibilityService.lastUnboundAt(context)
+    return if (unboundAt >= connectedAt) R.string.stop_reason_turned_off else R.string.stop_reason_killed
+}
+
+private fun isXiaomiFamily(): Boolean {
+    val maker = Build.MANUFACTURER.lowercase()
+    return maker == "xiaomi" || maker == "redmi" || maker == "poco"
+}
+
+/** يفتح صفحة "التشغيل التلقائي" في أجهزة شاومي، وإلا صفحة معلومات التطبيق. */
+private fun openKeepAliveSettings(context: Context) {
+    val candidates = buildList {
+        if (isXiaomiFamily()) {
+            add(
+                Intent().setComponent(
+                    ComponentName(
+                        "com.miui.securitycenter",
+                        "com.miui.permcenter.autostart.AutoStartManagementActivity"
+                    )
+                )
+            )
+        }
+        add(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(Uri.fromParts("package", context.packageName, null))
+        )
+    }
+    for (intent in candidates) {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { context.startActivity(intent) }.isSuccess) return
+    }
+}
+
+/**
+ * إرشاد لإبقاء الخدمة تعمل: بعض الأجهزة (شاومي خاصة) توقف التطبيق في الخلفية
+ * فتنطفئ خدمة إمكانية الوصول ويُطلب تفعيلها من جديد.
+ */
+@Composable
+private fun KeepAliveCard() {
+    val context = LocalContext.current
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = stringResource(id = R.string.keep_alive_title),
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = stringResource(
+                    id = if (isXiaomiFamily()) R.string.keep_alive_desc_xiaomi else R.string.keep_alive_desc
+                ),
+                style = MaterialTheme.typography.bodySmall
+            )
+            OutlinedButton(
+                onClick = { openKeepAliveSettings(context) },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = stringResource(
+                        id = if (isXiaomiFamily()) R.string.keep_alive_open_autostart else R.string.keep_alive_open_app_info
+                    )
+                )
+            }
         }
     }
 }

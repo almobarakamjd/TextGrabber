@@ -46,6 +46,7 @@ import com.oqod.textgrabber.capture.MixedContentComposer
 import com.oqod.textgrabber.capture.PlacedText
 import com.oqod.textgrabber.capture.ScreenWord
 import com.oqod.textgrabber.capture.SelectionAnalyzer
+import com.oqod.textgrabber.capture.SelectionRules
 import com.oqod.textgrabber.capture.TextBlock
 import com.oqod.textgrabber.data.CopiedTextStore
 import com.oqod.textgrabber.ocr.OcrEngine
@@ -124,6 +125,20 @@ class MyAccessibilityService : AccessibilityService() {
         private const val PREFS_NAME = "text_grabber_service_prefs"
         private const val KEY_FLOATING_BUTTON_ENABLED = "floating_button_enabled"
 
+        // وقتا آخر اتصال للخدمة وآخر فصل منظَّم لها. بهما تميّز الشاشة
+        // الرئيسية سبب توقفها: فصل بلا قتل (أطفأها النظام أو المستخدم)، أو
+        // قتل للتطبيق نفسه (لا يُستدعى معه onUnbind فلا يُسجَّل فصل).
+        private const val KEY_LAST_CONNECTED_AT = "last_connected_at"
+        private const val KEY_LAST_UNBOUND_AT = "last_unbound_at"
+
+        fun lastConnectedAt(context: Context): Long =
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getLong(KEY_LAST_CONNECTED_AT, 0L)
+
+        fun lastUnboundAt(context: Context): Long =
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getLong(KEY_LAST_UNBOUND_AT, 0L)
+
         // مرجع للخدمة الجارية حاليا، تستخدمه شاشة الإعدادات وبلاطة
         // الإعدادات السريعة (Quick Settings Tile) لإظهار/إخفاء الزر العائم
         // فورا دون الحاجة لإعادة تشغيل الخدمة.
@@ -181,9 +196,16 @@ class MyAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         instance = this
+        recordServiceEvent(KEY_LAST_CONNECTED_AT)
         createNotificationChannelIfNeeded()
         registerScreenOffReceiver()
         applyFloatingButtonVisibility(isFloatingButtonEnabled(this))
+    }
+
+    private fun recordServiceEvent(key: String) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putLong(key, System.currentTimeMillis())
+            .apply()
     }
 
     private fun registerScreenOffReceiver() {
@@ -509,16 +531,38 @@ class MyAccessibilityService : AccessibilityService() {
      */
     private fun analyzeSelection(selectedRect: Rect): CopyMode {
         val bounds = collectTextBounds(selectedRect)
-        if (bounds.isEmpty()) return CopyMode.IMAGE
-        if (collectImageRegions(selectedRect).isNotEmpty()) return CopyMode.MIXED
+        val hasUiText = bounds.isNotEmpty()
+        val hasImages = hasUiText && collectImageRegions(selectedRect).isNotEmpty()
 
         // احتياط للتطبيقات التي ترسم صورها بنفسها فلا تظهر عناصر صور في
         // الواجهة: نعتمد على المساحة الخالية من النص، بشرط أن تكون معتبرة.
         val uncovered = SelectionAnalyzer.findImageBands(selectedRect, bounds)
             .sumOf { it.height() }
         val ratio = uncovered.toFloat() / selectedRect.height().coerceAtLeast(1)
-        return if (ratio >= MIN_UNCOVERED_RATIO_FOR_MIXED) CopyMode.MIXED else CopyMode.TEXT
+        return SelectionRules.decideMode(hasUiText, hasImages, ratio, MIN_UNCOVERED_RATIO_FOR_MIXED)
     }
+
+    /**
+     * نص العنصر كما تقرؤه الواجهة: `text` أولا، ثم الوصف للعناصر الطرفية
+     * العامة (تطبيقات Flutter وCompose تضع نصها فيه). انظر [SelectionRules].
+     */
+    private fun nodeText(node: AccessibilityNodeInfo): String? {
+        val text = node.text?.toString()
+        if (!text.isNullOrBlank()) return text
+        val description = node.contentDescription?.toString()
+        if (description.isNullOrBlank()) return null
+        val accepted = SelectionRules.acceptsDescriptionAsText(
+            node.className?.toString(),
+            node.childCount
+        )
+        return if (accepted) description else null
+    }
+
+    private fun Rect.toBox() = Box(left, top, right, bottom)
+
+    /** هل العنصر النصي من محتوى المربع؟ القاعدة نفسها للمحلِّل وللاستخراج. */
+    private fun isTextHit(bounds: Rect, target: Rect): Boolean =
+        SelectionRules.isTextHit(bounds.toBox(), target.toBox())
 
     /**
      * يكتشف عناصر الصور داخل المربع **بحدودها الحقيقية** من شجرة الواجهة،
@@ -610,8 +654,8 @@ class MyAccessibilityService : AccessibilityService() {
         val bounds = Rect()
         node.getBoundsInScreen(bounds)
 
-        if (Rect.intersects(bounds, target) && !node.text.isNullOrBlank() &&
-            isMeaningfullyInside(bounds, target)
+        if (Rect.intersects(bounds, target) && nodeText(node) != null &&
+            isTextHit(bounds, target)
         ) {
             val clipped = Rect(bounds)
             if (clipped.intersect(target)) result.add(clipped)
@@ -645,12 +689,14 @@ class MyAccessibilityService : AccessibilityService() {
         node.getBoundsInScreen(bounds)
 
         if (Rect.intersects(bounds, target)) {
-            val text = node.text?.toString()
+            val text = nodeText(node)
             if (!text.isNullOrBlank()) {
                 val precise = extractWordsInsideRect(node, text, target)
                 val value = when {
                     precise != null -> precise.takeIf { it.isNotBlank() }
-                    isMeaningfullyInside(bounds, target) -> text.trim()
+                    // بلا مواقع أحرف: نص العنصر كاملا، بالقاعدة التي أظهرت
+                    // زر "نسخ" نفسها حتى لا يظهر الزر ثم يخرج النسخ فارغا.
+                    isTextHit(bounds, target) -> text.trim()
                     else -> null
                 }
                 if (value != null) result.add(TextBlock(value, bounds.top, Rect(bounds)))
@@ -1480,6 +1526,7 @@ class MyAccessibilityService : AccessibilityService() {
         }
         // بدون هذا الإغلاق يتراكم خيط تنفيذ جديد مع كل إعادة ربط للخدمة.
         runCatching { screenshotExecutor.shutdownNow() }
+        recordServiceEvent(KEY_LAST_UNBOUND_AT)
         instance = null
         return super.onUnbind(intent)
     }

@@ -50,7 +50,7 @@ class SelectionOverlayView(
         NONE, MOVE, TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT, TOP, BOTTOM, LEFT, RIGHT
     }
 
-    private enum class PendingButton { NONE, COPY, IMAGE, EXTENDED }
+    private enum class PendingButton { NONE, COPY, TEXT_ONLY, IMAGE, EXTENDED }
 
     private val backgroundPaint = Paint().apply {
         color = Color.parseColor("#40000000")
@@ -138,6 +138,11 @@ class SelectionOverlayView(
     private val buttonGapPx = dpToPx(8f)
     private val buttonMarginPx = dpToPx(16f)
 
+    // زر "نسخ" لنص الواجهة وحده، يظهر بجانب "نسخ مركب" حتى لا يُحرم المستخدم
+    // من النسخ الحرفي الفوري حين يكون في المربع صور لا يريد قراءتها.
+    private val textOnlyButtonWidthPx = dpToPx(60f)
+    private val textOnlyButtonRect = RectF()
+
     private val copyButtonRect = RectF()
     private val imageButtonRect = RectF()
     private val extendedChipRect = RectF()
@@ -181,6 +186,9 @@ class SelectionOverlayView(
         drawHandles(canvas)
 
         layoutButtons()
+        if (showsTextOnlyButton()) {
+            drawButton(canvas, textOnlyButtonRect, COPY_LABEL, buttonPaint)
+        }
         drawButton(canvas, copyButtonRect, copyLabel(), buttonPaint)
         drawButton(canvas, imageButtonRect, IMAGE_LABEL, buttonPaint)
         drawButton(
@@ -208,6 +216,8 @@ class SelectionOverlayView(
         }
     }
 
+    private fun showsTextOnlyButton() = copyMode == CopyMode.MIXED
+
     private fun copyLabel(): String = when (copyMode) {
         CopyMode.TEXT -> COPY_LABEL
         CopyMode.IMAGE -> COPY_OCR_LABEL
@@ -225,8 +235,9 @@ class SelectionOverlayView(
      * المربع، أو أعلاه إن لم تتسع المساحة أسفله.
      */
     private fun layoutButtons() {
-        val groupWidth = copyButtonWidthPx + imageButtonWidthPx + extendedChipWidthPx +
-            buttonGapPx * 2
+        val textOnlyWidth = if (showsTextOnlyButton()) textOnlyButtonWidthPx + buttonGapPx else 0
+        val groupWidth = textOnlyWidth + copyButtonWidthPx + imageButtonWidthPx +
+            extendedChipWidthPx + buttonGapPx * 2
         var top = confirmedRect.bottom + buttonMarginPx
         if (top + buttonHeightPx > height) {
             top = confirmedRect.top - buttonMarginPx - buttonHeightPx
@@ -236,7 +247,15 @@ class SelectionOverlayView(
         val maxLeft = (width - groupWidth).coerceAtLeast(0).toFloat()
         val groupLeft = (confirmedRect.centerX() - groupWidth / 2f).coerceIn(0f, maxLeft)
 
-        copyButtonRect.set(groupLeft, top, groupLeft + copyButtonWidthPx, top + buttonHeightPx)
+        if (showsTextOnlyButton()) {
+            textOnlyButtonRect.set(
+                groupLeft, top, groupLeft + textOnlyButtonWidthPx, top + buttonHeightPx
+            )
+        } else {
+            textOnlyButtonRect.setEmpty()
+        }
+        val copyLeft = groupLeft + textOnlyWidth
+        copyButtonRect.set(copyLeft, top, copyLeft + copyButtonWidthPx, top + buttonHeightPx)
         val imageLeft = copyButtonRect.right + buttonGapPx
         imageButtonRect.set(imageLeft, top, imageLeft + imageButtonWidthPx, top + buttonHeightPx)
         val chipLeft = imageButtonRect.right + buttonGapPx
@@ -274,6 +293,8 @@ class SelectionOverlayView(
     private fun handleDown(event: MotionEvent): Boolean {
         if (mode == Mode.CONFIRMING) {
             when {
+                showsTextOnlyButton() && textOnlyButtonRect.contains(event.x, event.y) ->
+                    pendingButton = PendingButton.TEXT_ONLY
                 copyButtonRect.contains(event.x, event.y) -> pendingButton = PendingButton.COPY
                 imageButtonRect.contains(event.x, event.y) -> pendingButton = PendingButton.IMAGE
                 extendedChipRect.contains(event.x, event.y) ->
@@ -338,6 +359,9 @@ class SelectionOverlayView(
         if (mode == Mode.CONFIRMING) {
             if (activeHandle == Handle.NONE) {
                 when {
+                    pendingButton == PendingButton.TEXT_ONLY &&
+                        textOnlyButtonRect.contains(event.x, event.y) ->
+                        onCopyText(toScreenRect(confirmedRect), CopyMode.TEXT, extendedCapture)
                     pendingButton == PendingButton.COPY && copyButtonRect.contains(event.x, event.y) ->
                         onCopyText(toScreenRect(confirmedRect), copyMode, extendedCapture)
                     pendingButton == PendingButton.IMAGE && imageButtonRect.contains(event.x, event.y) ->
